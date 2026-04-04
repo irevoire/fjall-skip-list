@@ -1,0 +1,16 @@
+[package]
+name = "fjall-skip-list"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fiole = { path = "../fiole", features = ["roaring"] }
+fjall = "3.1.2"
+rand = "0.10.1"
+roaring = "0.11.3"
+thiserror = "2.0.18"
+
+[dev-dependencies]
+insta = "1.47.2"
+tempfile = "3.27.0"
+
