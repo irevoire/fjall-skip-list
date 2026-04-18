@@ -1,73 +1,134 @@
 use fiole::{
-    codec::{Decode, Encode, RoaringBitmapCodec, Unspecified, U32, U8},
+    codec::{
+        Bytes, ComposeCodec, Decode, DecodingVec, Encode, EncodingVec, Fresh, RoaringBitmapCodec,
+        Unspecified, U8,
+    },
     Keyspace, Wtxn,
 };
-use fjall::Slice;
 use rand::RngExt;
 use roaring::RoaringBitmap;
-use std::{borrow::Cow, convert::Infallible};
+use std::fmt;
+use std::{convert::Infallible, marker::PhantomData};
 
-struct Key {
-    level: u8,
-    value: Vec<u8>,
+pub enum Error<Codec: Encode + Decode> {
+    CouldNotEncodeValue(<Codec as Encode>::Error),
+    CouldNotDecodeValue(<Codec as Decode>::Error),
 }
 
-enum KeyCodec {}
-
-impl Encode for KeyCodec {
-    type Item = Key;
-    type Error = ();
-
-    fn encode(item: &Self::Item) -> Result<Slice, Self::Error> {
-        let mut buf = Vec::new();
-        buf.push(item.level);
-        buf.extend(&item.value);
-
-        Ok(buf.into())
+impl<Codec> fmt::Display for Error<Codec>
+where
+    Codec: Encode + Decode,
+    <Codec as Encode>::Error: fmt::Display,
+    <Codec as Decode>::Error: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::CouldNotEncodeValue(error) => error.fmt(f),
+            Error::CouldNotDecodeValue(error) => error.fmt(f),
+        }
     }
 }
 
-impl Decode for KeyCodec {
-    type Item = Key;
-    type Error = ();
+impl<Codec> fmt::Debug for Error<Codec>
+where
+    Codec: Encode + Decode,
+    <Codec as Encode>::Error: fmt::Debug,
+    <Codec as Decode>::Error: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CouldNotEncodeValue(arg0) => {
+                f.debug_tuple("CouldNotEncodeValue").field(arg0).finish()
+            }
+            Self::CouldNotDecodeValue(arg0) => {
+                f.debug_tuple("CouldNotDecodeValue").field(arg0).finish()
+            }
+        }
+    }
+}
 
-    fn decode(bytes: Slice) -> Result<Self::Item, Self::Error> {
-        let level = bytes[0];
+impl<Codec> std::error::Error for Error<Codec>
+where
+    Codec: Encode + Decode,
+    <Codec as Encode>::Error: std::error::Error,
+    <Codec as Decode>::Error: std::error::Error,
+{
+}
 
+struct Key<Value> {
+    level: u8,
+    value: fjall::Slice,
+    marker: PhantomData<Value>,
+}
+
+struct KeyCodec<Value>(PhantomData<Value>);
+
+impl<Value> Encode for KeyCodec<Value> {
+    type Item = Key<Value>;
+    type Error = Infallible;
+
+    fn encode(
+        encoding: EncodingVec<Fresh>,
+        item: &Self::Item,
+    ) -> Result<EncodingVec<Fresh>, Self::Error> {
+        let Self::Item {
+            level,
+            value,
+            marker: _,
+        } = item;
+        let Ok(encoding) = U8::encode(encoding, &level);
+        Bytes::encode(encoding, &value)
+    }
+}
+
+impl<Value> Decode for KeyCodec<Value> {
+    type Item = Key<Value>;
+    type Error = <U8 as Decode>::Error;
+
+    fn decode(bytes: &mut DecodingVec) -> Result<Self::Item, Self::Error> {
+        let (level, value) =
+            ComposeCodec::<(U8, Bytes)>::decode(bytes).map_err(|err| err.unwrap_C1())?;
         Ok(Key {
             level,
-            value: bytes[1..].to_vec(),
+            value: value.into(),
+            marker: PhantomData,
         })
     }
 }
 
-pub struct DocId(u32);
-type DocIdCodec = U32<fiole::byteorder::BE>;
-
-pub struct SkipList {
-    ks: Keyspace<KeyCodec, RoaringBitmapCodec>,
+pub struct SkipList<Value: Encode + Decode> {
+    ks: Keyspace<KeyCodec<Value>, RoaringBitmapCodec>,
 }
 
-impl SkipList {
+impl<Value: Encode + Decode> SkipList<Value> {
     pub fn new(ks: Keyspace<Unspecified, Unspecified>) -> Self {
         Self {
             ks: ks.remap_types(),
         }
     }
 
-    pub fn insert(
+    pub fn insert<'a>(
         &self,
         wtxn: &mut Wtxn,
         docid: u32,
-        values: Vec<Vec<u8>>,
-    ) -> Result<(), fiole::Error<Infallible, Infallible>> {
+        values: impl IntoIterator<Item = &'a <Value as Encode>::Item>,
+    ) -> Result<(), Error<Value>>
+    where
+        <Value as Encode>::Item: 'a,
+    {
         for value in values {
-            self.insert_at_level(wtxn, 0, docid, value)
+            self.insert_at_level(wtxn, 0, docid, value)?;
         }
         Ok(())
     }
 
-    fn insert_at_level(&self, wtxn: &mut Wtxn, level: u8, docid: u32, value: Vec<u8>) {
+    fn insert_at_level<'a>(
+        &self,
+        wtxn: &mut Wtxn,
+        level: u8,
+        docid: u32,
+        value: &'a <Value as Encode>::Item,
+    ) -> Result<(), Error<Value>> {
         let mut rng = rand::rng();
 
         self.ks
@@ -75,41 +136,58 @@ impl SkipList {
                 wtxn,
                 &Key {
                     level,
-                    value: value.to_vec(),
+                    value: Value::encode_alloc(value)
+                        .map_err(Error::CouldNotEncodeValue)?
+                        .into_fjall_slice(),
+                    marker: PhantomData,
                 },
                 &RoaringBitmap::from_iter([docid]),
             )
             .unwrap();
 
         if rng.random_bool(0.5) {
-            self.insert_at_level(wtxn, level + 1, docid, value);
+            self.insert_at_level(wtxn, level + 1, docid, value)?;
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod test {
-    use fiole::Readable;
+    use std::fmt;
+
+    use fiole::{
+        byteorder::BE,
+        codec::{Decode, Encode, U32},
+        Readable,
+    };
     use fjall::KeyspaceCreateOptions;
     use tempfile::TempDir;
 
     use crate::SkipList;
 
-    struct TestDb {
+    struct TestDb<Value: Encode + Decode> {
         db: fiole::Database,
-        sl: SkipList,
-        dir: TempDir,
+        sl: SkipList<Value>,
+        _dir: TempDir,
     }
 
-    impl TestDb {
-        fn create() -> TestDb {
+    impl<Value> TestDb<Value>
+    where
+        Value: Encode + Decode,
+        <Value as Encode>::Item: fmt::Debug,
+        <Value as Encode>::Error: std::error::Error,
+        <Value as Decode>::Item: fmt::Debug,
+        <Value as Decode>::Error: std::error::Error,
+    {
+        fn create() -> TestDb<Value> {
             let dir = tempfile::tempdir().unwrap();
             let db = fiole::Database::builder(dir.path()).unwrap();
             let ks = db
                 .keyspace("skip list", KeyspaceCreateOptions::default)
                 .unwrap();
             let sl = SkipList::new(ks);
-            TestDb { db, sl, dir }
+            TestDb { db, sl, _dir: dir }
         }
 
         pub fn display(&self, rtxn: &impl Readable) -> String {
@@ -121,7 +199,8 @@ mod test {
                     level = Some(key.level);
                     ret.push_str(&format!("Level {}:\n", key.level));
                 }
-                ret.push_str(&format!("\t- {:?}: {:?}\n", key.value, value));
+                let decoded_key = Value::decode(&mut key.value.into()).unwrap();
+                ret.push_str(&format!("\t- {:?}: {:?}\n", decoded_key, value));
             }
 
             ret
@@ -130,20 +209,14 @@ mod test {
 
     #[test]
     fn insert() {
-        let db = TestDb::create();
+        let db = TestDb::<U32<BE>>::create();
         let mut wtxn = db.db.write_tx().unwrap();
-        db.sl.insert(&mut wtxn, 0, vec![vec![0]]).unwrap();
-        db.sl.insert(&mut wtxn, 1, vec![vec![1]]).unwrap();
+        db.sl.insert(&mut wtxn, 0, [&0_u32]).unwrap();
+        db.sl.insert(&mut wtxn, 1, [&1_u32]).unwrap();
         insta::assert_snapshot!(db.display(&wtxn), @r"
         Level 0:
-        	- [0]: RoaringBitmap<[0]>
-        	- [1]: RoaringBitmap<[1]>
-        Level 1:
-        	- [1]: RoaringBitmap<[1]>
-        Level 2:
-        	- [1]: RoaringBitmap<[1]>
-        Level 3:
-        	- [1]: RoaringBitmap<[1]>
+        	- 0: RoaringBitmap<[0]>
+        	- 1: RoaringBitmap<[1]>
         ");
     }
 }
