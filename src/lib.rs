@@ -1,100 +1,17 @@
 use fiole::{
-    codec::{
-        Bytes, ComposeCodec, Decode, DecodingVec, Encode, EncodingVec, Fresh, RoaringBitmapCodec,
-        Unspecified, U8,
-    },
+    codec::{Decode, Encode, RoaringBitmapCodec, Unspecified},
     Keyspace, Wtxn,
 };
 use rand::RngExt;
 use roaring::RoaringBitmap;
-use std::fmt;
-use std::{convert::Infallible, marker::PhantomData};
+use std::marker::PhantomData;
 
-pub enum Error<Codec: Encode + Decode> {
-    CouldNotEncodeValue(<Codec as Encode>::Error),
-    CouldNotDecodeValue(<Codec as Decode>::Error),
-}
+mod key;
 
-impl<Codec> fmt::Display for Error<Codec>
-where
-    Codec: Encode + Decode,
-    <Codec as Encode>::Error: fmt::Display,
-    <Codec as Decode>::Error: fmt::Display,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::CouldNotEncodeValue(error) => error.fmt(f),
-            Error::CouldNotDecodeValue(error) => error.fmt(f),
-        }
-    }
-}
+mod error;
+pub use error::Error;
 
-impl<Codec> fmt::Debug for Error<Codec>
-where
-    Codec: Encode + Decode,
-    <Codec as Encode>::Error: fmt::Debug,
-    <Codec as Decode>::Error: fmt::Debug,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CouldNotEncodeValue(arg0) => {
-                f.debug_tuple("CouldNotEncodeValue").field(arg0).finish()
-            }
-            Self::CouldNotDecodeValue(arg0) => {
-                f.debug_tuple("CouldNotDecodeValue").field(arg0).finish()
-            }
-        }
-    }
-}
-
-impl<Codec> std::error::Error for Error<Codec>
-where
-    Codec: Encode + Decode,
-    <Codec as Encode>::Error: std::error::Error,
-    <Codec as Decode>::Error: std::error::Error,
-{
-}
-
-struct Key<Value> {
-    level: u8,
-    value: fjall::Slice,
-    marker: PhantomData<Value>,
-}
-
-struct KeyCodec<Value>(PhantomData<Value>);
-
-impl<Value> Encode for KeyCodec<Value> {
-    type Item = Key<Value>;
-    type Error = Infallible;
-
-    fn encode(
-        encoding: EncodingVec<Fresh>,
-        item: &Self::Item,
-    ) -> Result<EncodingVec<Fresh>, Self::Error> {
-        let Self::Item {
-            level,
-            value,
-            marker: _,
-        } = item;
-        let Ok(encoding) = U8::encode(encoding, &level);
-        Bytes::encode(encoding, &value)
-    }
-}
-
-impl<Value> Decode for KeyCodec<Value> {
-    type Item = Key<Value>;
-    type Error = <U8 as Decode>::Error;
-
-    fn decode(bytes: &mut DecodingVec) -> Result<Self::Item, Self::Error> {
-        let (level, value) =
-            ComposeCodec::<(U8, Bytes)>::decode(bytes).map_err(|err| err.unwrap_C1())?;
-        Ok(Key {
-            level,
-            value: value.into(),
-            marker: PhantomData,
-        })
-    }
-}
+use crate::key::{Key, KeyCodec};
 
 pub struct SkipList<Value: Encode + Decode> {
     ks: Keyspace<KeyCodec<Value>, RoaringBitmapCodec>,
